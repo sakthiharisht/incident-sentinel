@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>incident-sentinel · approvals</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>incident-sentinel</span>
+      <span class="brand-sub">approval console</span>
+    </div>
+    <form id="token-form" class="token-form" autocomplete="off">
+      <label for="token" class="sr-only">Approver token</label>
+      <input id="token" type="password" placeholder="Approver or viewer token" spellcheck="false">
+      <button type="submit">Use token</button>
+      <span id="whoami" class="muted"></span>
+    </form>
+  </header>
+
+  <main class="layout">
+    <section class="queue" aria-labelledby="queue-title">
+      <div class="queue-head">
+        <h2 id="queue-title">Runs</h2>
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" data-filter="awaiting_approval" aria-selected="true">Awaiting</button>
+          <button type="button" role="tab" data-filter="" aria-selected="false">All</button>
+        </div>
+      </div>
+      <ul id="run-list" class="run-list" aria-live="polite"></ul>
+      <p id="queue-empty" class="muted empty" hidden>Nothing waiting for a decision.</p>
+    </section>
+
+    <section id="detail" class="detail" aria-live="polite">
+      <div class="placeholder">
+        <h1>Select a run</h1>
+        <p class="muted">Every write action waits here for a human. Text from logs, alerts and tickets is
+          untrusted: read the security flags before approving.</p>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

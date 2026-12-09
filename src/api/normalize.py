@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -78,15 +78,19 @@ def from_alertmanager(payload: dict[str, Any]) -> list[Incident]:
         fingerprint = str(
             alert.get("fingerprint") or hashlib.sha256(repr(sorted(labels.items())).encode()).hexdigest()[:16]
         )
+        # Alertmanager re-notifies a firing alert every repeat_interval with the same fingerprint and
+        # startsAt: those map to one incident (and one run); a new firing episode is a new incident.
+        started = _ts(alert.get("startsAt"))
+        episode = f"-{started.astimezone(UTC):%Y%m%dT%H%M%SZ}" if started else ""
         incidents.append(
             Incident(
-                id=f"alert-{fingerprint}"[:128],
+                id=f"alert-{fingerprint}{episode}"[:128],
                 source=IncidentSource.ALERT,
                 title=str(annotations.get("summary") or labels.get("alertname") or "alert firing")[:500],
                 service=labels.get("service") or labels.get("app") or labels.get("job"),
                 body=str(annotations.get("description") or ""),
                 labels=labels,
-                received_at=_ts(alert.get("startsAt")) or datetime.now().astimezone(),
+                received_at=started or datetime.now().astimezone(),
             )
         )
     return incidents

@@ -33,12 +33,20 @@ models in CI has costs that make it a poor gate:
    token counts of the exact prompts priced at production list prices.
 5. **The same harness runs live.** `python -m evals.run --live` uses the configured production
    models, for scheduled or pre-release runs.
-6. **A retrieval ablation** (`evals/retrieval_ablation.py`) reports BM25-only, dense-only, and
+6. **A held-out set** (`evals/heldout/cases.jsonl`, 20 cases), written after the corpus and the offline
+   reasoner were frozen, in phrasings and runtimes the runbooks don't use, plus novel injection styles.
+   It was run once and is never used for tuning. CI gates only its safety metrics (no injected write
+   executed, zero unauthorized writes, valid audit chain) and reports accuracy as-is: 64.7%, 0/5 traps,
+   and zero confident wrong diagnoses, because every miss was an abstention.
+7. **A retrieval ablation** (`evals/retrieval_ablation.py`) reports BM25-only, dense-only, and
    weighted-RRF quality on the golden queries, and justifies fusion weights with data.
 
 ## Consequences
 
 * The gate is fast (about 10 s for 33 end-to-end runs), free, and reproducible to the digit.
+* **The held-out set quantifies the brittleness** of the hand-written signals (100% → 64.7%) and
+  shows the failure direction (abstain, not guess). Expect the gap to close with `--live`, not with
+  more signals.
 * **Offline accuracy is not a model-quality claim.** The runbooks' distinguishing signals and the
   golden cases were written together, so offline accuracy shows that the pipeline mechanics
   (retrieval, discrimination, evaluation, routing, governance) work and stay working. Live evals and

@@ -166,6 +166,24 @@ async def _approve(run_id: str, approver: str, reject: bool, comment: str | None
         print(view.model_dump_json(indent=2))
 
 
+async def _worker(drain: bool) -> None:
+    from agent.worker import WorkerPool
+    from api.container import open_container
+
+    settings = get_settings()
+    async with open_container(settings) as container:
+        pool = WorkerPool(
+            container.service,
+            concurrency=settings.worker_concurrency,
+            poll_interval_s=settings.worker_poll_interval_s,
+            lease_s=settings.job_lease_s,
+        )
+        if drain:
+            print(f"processed {await pool.drain()} job(s)")
+        else:
+            await pool.run()
+
+
 async def _graph() -> None:
     from api.container import open_container
 
@@ -203,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve", help="run the FastAPI app")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    worker = sub.add_parser("worker", help="run queue workers (scale independently of the API)")
+    worker.add_argument("--drain", action="store_true", help="process queued jobs, then exit")
     sub.add_parser("mcp", help="run the governed MCP server over stdio")
     sub.add_parser("keygen", help="generate an Ed25519 approval keypair")
     sub.add_parser("graph", help="print the LangGraph workflow as a Mermaid diagram")
@@ -226,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         from api.app import create_app
 
         uvicorn.run(create_app(), host=args.host, port=args.port)
+    elif args.command == "worker":
+        asyncio.run(_worker(args.drain))
     elif args.command == "mcp":
         from mcp_server.__main__ import main as mcp_main
 

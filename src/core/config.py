@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     approval_ttl_s: int = Field(default=900, ge=30, le=86_400)
     # JSON object approver-name -> bearer token, e.g. {"alice": "s3cr3t"}.
     approver_tokens: dict[str, SecretStr] = Field(default_factory=dict)
+    # Read-only API access (run details, ROI, security events). Approvers can always read.
+    viewer_tokens: dict[str, SecretStr] = Field(default_factory=dict)
 
     # --- Integrations ------------------------------------------------------------------------
     write_backend: Literal["outbox", "github"] = "outbox"
@@ -72,6 +74,17 @@ class Settings(BaseSettings):
     # Optional bearer token required on the alert/ticket/deploy webhooks.
     ingest_token: SecretStr | None = None
     mcp_transport: Literal["inprocess", "stdio"] = "inprocess"
+    # Per-client token bucket on ingestion endpoints (requests/minute; 0 disables). Per process:
+    # enforce the global limit at your ingress, this is the last line of defence.
+    rate_limit_per_minute: int = Field(default=120, ge=0)
+
+    # --- Work queue ----------------------------------------------------------------------------
+    # Webhooks enqueue durable jobs; workers claim them (FOR UPDATE SKIP LOCKED on Postgres), so
+    # any number of API/worker replicas can share one database.
+    run_workers: bool = True
+    worker_concurrency: int = Field(default=2, ge=1, le=64)
+    worker_poll_interval_s: float = Field(default=0.5, gt=0)
+    job_lease_s: int = Field(default=600, ge=30)
 
     # --- Observability & ROI -----------------------------------------------------------------
     service_name: str = "incident-sentinel"

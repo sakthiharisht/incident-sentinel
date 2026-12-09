@@ -102,3 +102,26 @@ def test_weighted_rrf_lets_a_strong_leg_dominate() -> None:
     assert reciprocal_rank_fusion([lexical, dense], weights=(1.0, 0.5))[0].doc_id == "pool"
     with pytest.raises(ValueError, match="one weight"):
         reciprocal_rank_fusion([lexical, dense], weights=(1.0,))
+
+
+@pytest.mark.anyio
+async def test_litellm_embedder_requests_fixed_dimensions_and_validates_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    from retrieval.embeddings import LiteLLMEmbedder
+
+    seen: dict[str, object] = {}
+
+    async def fake_aembedding(**kwargs: object) -> object:
+        seen.update(kwargs)
+        dims = 384 if kwargs["model"] == "good" else 12
+        return type("Resp", (), {"data": [{"embedding": [0.1] * dims} for _ in kwargs["input"]]})()  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(litellm, "aembedding", fake_aembedding)
+    vectors = await LiteLLMEmbedder("good", 384).embed(["a", "b"])
+    assert len(vectors) == 2 and len(vectors[0]) == 384
+    assert seen["dimensions"] == 384 and seen["input"] == ["a", "b"]
+    with pytest.raises(ValueError, match="384-dimensional"):
+        await LiteLLMEmbedder("bad", 384).embed(["a"])

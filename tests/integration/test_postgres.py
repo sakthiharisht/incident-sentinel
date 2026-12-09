@@ -6,6 +6,7 @@ Runs when SENTINEL_TEST_PG_DSN points at a Postgres with the pgvector extension 
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import Callable
@@ -93,9 +94,63 @@ async def test_full_run_on_postgres_checkpointer_and_pgvector(case_loader: Loade
         pg_dsn=DSN,
     )
     async with open_container(settings, mock=MockProvider()) as container:
-        view = await container.service.start(await case_loader(container, "GC-014"))
+        incident = await case_loader(container, "GC-014")
+        # The database outlives test runs and incidents are de-duplicated by id: use a fresh one.
+        incident = incident.model_copy(update={"id": f"{incident.id}-{uuid.uuid4().hex[:8]}"})
+        view = await container.service.start(incident)
         assert view.status is RunStatus.AWAITING_APPROVAL
         assert view.diagnosis is not None and view.diagnosis.root_cause_category == "db_primary_failover"
         done = await container.service.decide(view.run_id, ApprovalDecision(approve=True), approver="alice")
         assert done.status is RunStatus.COMPLETED
         assert (await container.store.verify_audit_chain()).valid
+
+
+@pytest.mark.anyio
+async def test_skip_locked_gives_each_job_to_exactly_one_replica() -> None:
+    assert DSN is not None
+    replicas = [OperationalStore.from_url(DSN) for _ in range(4)]
+    await replicas[0].init()
+    prefix = f"run-q-{uuid.uuid4().hex[:6]}"
+    ours = {f"{prefix}-{i}" for i in range(12)}
+    for run_id in sorted(ours):
+        await replicas[0].enqueue_job(run_id=run_id, incident={"id": run_id})
+    claimed: list[str] = []
+
+    async def drain(store: OperationalStore, name: str) -> None:
+        while (job := await store.claim_job(worker_id=name)) is not None:
+            claimed.append(job.run_id)
+            await asyncio.sleep(0)  # yield so replicas interleave
+            await store.finish_job(job.id, status="done")
+
+    try:
+        await asyncio.gather(*(drain(store, f"replica-{i}") for i, store in enumerate(replicas)))
+    finally:
+        for store in replicas:
+            await store.close()
+    mine = [run_id for run_id in claimed if run_id.startswith(prefix)]
+    assert sorted(mine) == sorted(ours)  # every job processed, none twice
+
+
+@pytest.mark.anyio
+async def test_advisory_run_lock_serialises_replicas() -> None:
+    assert DSN is not None
+    first, second = OperationalStore.from_url(DSN), OperationalStore.from_url(DSN)
+    run_id = f"run-lock-{uuid.uuid4().hex[:6]}"
+    order: list[str] = []
+    try:
+        async with first.run_lock(run_id):
+            async with second.try_run_lock(run_id) as acquired:
+                assert not acquired
+            waiter = asyncio.create_task(_take(second, run_id, order))
+            await asyncio.sleep(0.3)
+            order.append("first releases")
+        await waiter
+        assert order == ["first releases", "second acquired"]
+    finally:
+        await first.close()
+        await second.close()
+
+
+async def _take(store: OperationalStore, run_id: str, order: list[str]) -> None:
+    async with store.run_lock(run_id):
+        order.append("second acquired")
