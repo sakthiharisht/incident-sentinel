@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -100,9 +100,8 @@ def _span(name: str, attributes: dict[str, Any]) -> Iterator[Span]:
             raise
 
 
-@contextmanager
-def agent_run_span(run_id: str, phase: str) -> Iterator[Span]:
-    with _span(
+def agent_run_span(run_id: str, phase: str) -> AbstractContextManager[Span]:
+    return _span(
         f"invoke_agent {AGENT_NAME}",
         {
             "gen_ai.operation.name": "invoke_agent",
@@ -112,23 +111,19 @@ def agent_run_span(run_id: str, phase: str) -> Iterator[Span]:
             "sentinel.run_id": run_id,
             "sentinel.phase": phase,
         },
-    ) as span:
-        yield span
+    )
 
 
-@contextmanager
-def node_span(node: str, run_id: str) -> Iterator[Span]:
-    with _span(
+def node_span(node: str, run_id: str) -> AbstractContextManager[Span]:
+    return _span(
         f"node {node}",
         {"openinference.span.kind": "CHAIN", "sentinel.node": node, "sentinel.run_id": run_id},
-    ) as span:
-        yield span
+    )
 
 
-@contextmanager
 def llm_span(
     *, deployment_group: str, task: str, request_model: str, max_tokens: int, run_id: str | None
-) -> Iterator[Span]:
+) -> AbstractContextManager[Span]:
     provider = request_model.split("/", 1)[0] if "/" in request_model else "unknown"
     attributes: dict[str, Any] = {
         "gen_ai.operation.name": "chat",
@@ -142,8 +137,7 @@ def llm_span(
     }
     if run_id:
         attributes["gen_ai.conversation.id"] = run_id
-    with _span(f"chat {request_model}", attributes) as span:
-        yield span
+    return _span(f"chat {request_model}", attributes)
 
 
 def record_llm_result(
@@ -172,9 +166,8 @@ def record_llm_result(
         span.set_attribute("output.value", _clip(output))
 
 
-@contextmanager
-def tool_span(tool: str, *, run_id: str | None, call_id: str, phase: str) -> Iterator[Span]:
-    with _span(
+def tool_span(tool: str, *, run_id: str | None, call_id: str, phase: str) -> AbstractContextManager[Span]:
+    return _span(
         f"execute_tool {tool}",
         {
             "gen_ai.operation.name": "execute_tool",
@@ -186,12 +179,10 @@ def tool_span(tool: str, *, run_id: str | None, call_id: str, phase: str) -> Ite
             "sentinel.tool.phase": phase,
             "sentinel.run_id": run_id or "",
         },
-    ) as span:
-        yield span
+    )
 
 
-@contextmanager
-def retrieval_span(*, query: str, kind: str, k: int) -> Iterator[Span]:
+def retrieval_span(*, query: str, kind: str, k: int) -> AbstractContextManager[Span]:
     attributes: dict[str, Any] = {
         "openinference.span.kind": "RETRIEVER",
         "sentinel.retrieval.kind": kind,
@@ -199,8 +190,7 @@ def retrieval_span(*, query: str, kind: str, k: int) -> Iterator[Span]:
     }
     if _state.capture_prompts:
         attributes["input.value"] = _clip(query)
-    with _span(f"retrieve {kind}", attributes) as span:
-        yield span
+    return _span(f"retrieve {kind}", attributes)
 
 
 def record_retrieval(span: Span, hits: Sequence[tuple[str, float, int | None, int | None]]) -> None:
