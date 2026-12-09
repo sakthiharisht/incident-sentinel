@@ -3,6 +3,8 @@
 Thanks for helping. The bar for changes is simple: CI must stay green, and the eval gate must not
 regress.
 
+This project follows the [Code of Conduct](CODE_OF_CONDUCT.md); by participating you agree to it.
+
 ## Setup
 
 ```bash
