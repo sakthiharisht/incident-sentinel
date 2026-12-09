@@ -209,6 +209,11 @@ class TriageService:
             if request.action.tool not in TIER1_TOOLS:
                 raise ApprovalGateError(f"{request.action.tool!r} is not human-approvable")
 
+            interrupt_id = str(snapshot.interrupts[0].id)
+            if not await self._store.record_decision(
+                run_id=run_id, interrupt_id=interrupt_id, approver=approver, approved=decision.approve
+            ):
+                raise ApprovalGateError("this approval request has already been decided")
             resume: dict[str, Any] = {
                 "approved": decision.approve,
                 "approver": approver,

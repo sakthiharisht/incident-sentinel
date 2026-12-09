@@ -31,6 +31,7 @@ from agent.service import ApprovalGateError, RunNotFoundError
 from agent.worker import WorkerPool
 from api.container import Container, open_container
 from api.normalize import (
+    MAX_ALERTS_PER_PAYLOAD,
     TicketWebhook,
     from_alertmanager,
     from_github_workflow_run,
@@ -72,14 +73,22 @@ class Principal:
 
 
 def _bearer(authorization: str | None) -> str | None:
+    """The token after ``Bearer ``, verbatim. No stripping: whitespace-like bytes must never
+    collapse to an empty string that could equal a misconfigured empty secret."""
     if authorization and authorization.startswith("Bearer "):
-        return authorization.removeprefix("Bearer ").strip()
+        token = authorization.removeprefix("Bearer ")
+        return token or None
     return None
+
+
+def _same(presented: str, secret: str) -> bool:
+    # Bytes, not str: compare_digest raises on non-ASCII str (a 500 instead of a 401).
+    return hmac.compare_digest(presented.encode(), secret.encode())
 
 
 def _match(presented: str, tokens: dict[str, Any]) -> str | None:
     for name, secret in tokens.items():
-        if hmac.compare_digest(presented, secret.get_secret_value()):
+        if _same(presented, secret.get_secret_value()):
             return str(name)
     return None
 
@@ -112,7 +121,7 @@ def require_ingest_token(
     if expected is None:
         return
     presented = _bearer(authorization)
-    if presented is None or not hmac.compare_digest(presented, expected.get_secret_value()):
+    if presented is None or not _same(presented, expected.get_secret_value()):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid ingest token")
 
 
@@ -153,13 +162,16 @@ async def github_webhook(
     container: ContainerDep,
     x_github_event: Annotated[str | None, Header()] = None,
     x_hub_signature_256: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
     body = await request.body()
     secret = container.settings.github_webhook_secret
-    if secret is not None and not verify_github_signature(
-        secret.get_secret_value(), body, x_hub_signature_256
-    ):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook signature")
+    if secret is not None:
+        if not verify_github_signature(secret.get_secret_value(), body, x_hub_signature_256):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook signature")
+    else:
+        # Without a webhook secret, fall back to the ingest token (prod requires both).
+        require_ingest_token(container, authorization)
     if x_github_event != "workflow_run":
         return {"ignored": f"event {x_github_event!r} is not handled"}
     try:
@@ -174,6 +186,9 @@ async def github_webhook(
 
 @router.post("/webhooks/alertmanager", status_code=status.HTTP_202_ACCEPTED, dependencies=INGEST)
 async def alert_webhook(payload: dict[str, Any], container: ContainerDep) -> dict[str, Any]:
+    if len(payload.get("alerts") or []) > MAX_ALERTS_PER_PAYLOAD:
+        # One request must not fan out into an unbounded number of paid triage runs.
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"at most {MAX_ALERTS_PER_PAYLOAD} alerts")
     return {"runs": [await _enqueue(container, incident) for incident in from_alertmanager(payload)]}
 
 
@@ -235,7 +250,13 @@ async def security_events(
 @router.get("/audit/verify")
 async def verify_audit(container: ContainerDep, _: Viewer) -> dict[str, Any]:
     result = await container.store.verify_audit_chain()
-    return {"valid": result.valid, "entries": result.entries, "first_bad_seq": result.first_bad_seq}
+    return {
+        "valid": result.valid,
+        "entries": result.entries,
+        "first_bad_seq": result.first_bad_seq,
+        "head_seq": result.head_seq,
+        "head_hash": result.head_hash,
+    }
 
 
 # -------------------------------------------------------------------------------------- decisions
@@ -290,6 +311,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.limiter = TokenBucketLimiter(per_minute=resolved.rate_limit_per_minute)
+        if resolved.ingest_token is None and resolved.github_webhook_secret is None:
+            log.warning("ingestion is unauthenticated: set SENTINEL_INGEST_TOKEN (required when env=prod)")
         async with open_container(resolved) as container:
             app.state.container = container
             recovered = await container.service.recover_incomplete()

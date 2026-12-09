@@ -30,6 +30,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    event,
     func,
     insert,
     select,
@@ -158,6 +159,18 @@ runs = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
+# One decision per approval request: a second approve (another replica, another CLI) is refused
+# before a second token can be minted.
+approval_decisions = Table(
+    "approval_decisions",
+    metadata,
+    Column("run_id", String(128), primary_key=True),
+    Column("interrupt_id", String(128), primary_key=True),
+    Column("approver", String(128), nullable=False),
+    Column("approved", Boolean, nullable=False),
+    Column("decided_at", DateTime(timezone=True), nullable=False),
+)
+
 # One run per incident id: webhook redeliveries and alert re-notifications map onto the same run.
 incident_runs = Table(
     "incident_runs",
@@ -200,9 +213,26 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS audit_log_no_mutation ON audit_log;
 CREATE TRIGGER audit_log_no_mutation BEFORE UPDATE OR DELETE ON audit_log
   FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only();
+DROP TRIGGER IF EXISTS audit_log_no_truncate ON audit_log;
+CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_log_is_append_only();
 """
 
 _AUDIT_LOCK_KEY = 0x5E7_1A11  # pg_advisory_xact_lock key serialising chain appends across processes
+
+
+def _begin_immediate(engine: AsyncEngine) -> None:
+    """SQLite file databases can be shared by processes (API, stdio MCP server, CLI). Taking the
+    write lock when a transaction starts serialises read-then-write sequences such as audit-chain
+    appends across processes, which a process-local lock cannot do."""
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _driver_autocommit(dbapi_connection: Any, _record: Any) -> None:
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _immediate(connection: Any) -> None:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +255,10 @@ class ChainVerification:
     valid: bool
     entries: int
     first_bad_seq: int | None = None
+    # Anchor (seq, hash) of the newest entry somewhere the database owner can't write: the chain
+    # alone can't reveal truncation or a rewrite with recomputed hashes.
+    head_seq: int | None = None
+    head_hash: str | None = None
 
 
 def _entry_hash(prev_hash: str, fields: dict[str, Any]) -> str:
@@ -251,6 +285,9 @@ class OperationalStore:
             )
         if url.startswith("sqlite"):
             Path(url.split("///", 1)[-1]).parent.mkdir(parents=True, exist_ok=True)
+            engine = create_async_engine(url, connect_args={"timeout": 30})
+            _begin_immediate(engine)
+            return cls(engine)
         return cls(create_async_engine(url, pool_pre_ping=True))
 
     @property
@@ -317,7 +354,13 @@ class OperationalStore:
             if row["prev_hash"] != prev or _entry_hash(prev, fields) != row["entry_hash"]:
                 return ChainVerification(valid=False, entries=len(rows), first_bad_seq=int(row["seq"]))
             prev = row["entry_hash"]
-        return ChainVerification(valid=True, entries=len(rows))
+        head = rows[-1] if rows else None
+        return ChainVerification(
+            valid=True,
+            entries=len(rows),
+            head_seq=int(head["seq"]) if head else None,
+            head_hash=str(head["entry_hash"]) if head else None,
+        )
 
     async def audit_entries(self, run_id: str | None = None) -> list[dict[str, Any]]:
         query = select(audit_log).order_by(audit_log.c.seq)
@@ -510,6 +553,25 @@ class OperationalStore:
         async with self.engine.connect() as conn:
             return [dict(r) for r in (await conn.execute(query)).mappings().all()]
 
+    # --- approval decisions ----------------------------------------------------------------------
+
+    async def record_decision(self, *, run_id: str, interrupt_id: str, approver: str, approved: bool) -> bool:
+        """Claim the right to decide one approval request. False means it was already decided."""
+        try:
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    insert(approval_decisions).values(
+                        run_id=run_id,
+                        interrupt_id=interrupt_id,
+                        approver=approver,
+                        approved=approved,
+                        decided_at=utcnow(),
+                    )
+                )
+        except IntegrityError:
+            return False
+        return True
+
     # --- de-duplication ----------------------------------------------------------------------
 
     async def claim_incident(self, *, incident_id: str, run_id: str) -> str | None:
@@ -609,7 +671,7 @@ class OperationalStore:
         async with self.engine.begin() as conn:
             result = await conn.execute(
                 update(triage_jobs)
-                .where(and_(triage_jobs.c.status == "running", triage_jobs.c.locked_at < cutoff))
+                .where(and_(triage_jobs.c.status == "running", triage_jobs.c.locked_at <= cutoff))
                 .values(status="queued", locked_by=None, updated_at=utcnow())
             )
         return int(result.rowcount or 0)

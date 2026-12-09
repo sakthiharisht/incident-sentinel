@@ -16,22 +16,22 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from api.app import create_app
-from tests.helpers import make_settings
+from tests.helpers import ALICE_TOKEN, INGEST_TOKEN, VIEWER_TOKEN, WEBHOOK_SECRET, make_settings
 
-INGEST = {"Authorization": "Bearer ingest-token"}
-ALICE = {"Authorization": "Bearer alice-token"}
-VIEWER = {"Authorization": "Bearer viewer-token"}
+INGEST = {"Authorization": f"Bearer {INGEST_TOKEN}"}
+ALICE = {"Authorization": f"Bearer {ALICE_TOKEN}"}
+VIEWER = {"Authorization": f"Bearer {VIEWER_TOKEN}"}
 
 
 def _client(**overrides: Any) -> TestClient:
-    settings = make_settings(
-        github_webhook_secret=SecretStr("whsec"),
-        ingest_token=SecretStr("ingest-token"),
-        viewer_tokens={"dashboard": SecretStr("viewer-token")},
-        worker_poll_interval_s=0.05,
-        **overrides,
-    )
-    return TestClient(create_app(settings))
+    options: dict[str, Any] = {
+        "github_webhook_secret": SecretStr(WEBHOOK_SECRET),
+        "ingest_token": SecretStr(INGEST_TOKEN),
+        "viewer_tokens": {"dashboard": SecretStr(VIEWER_TOKEN)},
+        "worker_poll_interval_s": 0.05,
+    }
+    options.update(overrides)
+    return TestClient(create_app(make_settings(**options)))
 
 
 @pytest.fixture
@@ -109,11 +109,9 @@ def test_incident_lifecycle_and_idempotency(
 
     assert client.get(f"/runs/{run_id}", headers=VIEWER).json()["action_result"]["outcome"] == "ok"
     assert client.get("/runs/does-not-exist", headers=VIEWER).status_code == 404
-    assert client.get("/audit/verify", headers=VIEWER).json() == {
-        "valid": True,
-        "entries": 2,
-        "first_bad_seq": None,
-    }
+    chain = client.get("/audit/verify", headers=VIEWER).json()
+    assert chain["valid"] is True and chain["first_bad_seq"] is None
+    assert chain["entries"] == 3 and chain["head_seq"] == 3 and len(chain["head_hash"]) == 64
     roi = client.get("/roi", headers=VIEWER).json()
     assert roi["summary"]["runs"] == 1 and roi["runs"][0]["run_id"] == run_id
     completed = client.get("/runs", params={"status": "completed"}, headers=VIEWER).json()
@@ -122,7 +120,7 @@ def test_incident_lifecycle_and_idempotency(
 
 def _signed(payload: dict[str, Any], event: str = "workflow_run") -> tuple[bytes, dict[str, str]]:
     body = json.dumps(payload).encode()
-    signature = "sha256=" + hmac.new(b"whsec", body, hashlib.sha256).hexdigest()
+    signature = "sha256=" + hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
     return body, {
         "X-GitHub-Event": event,
         "X-Hub-Signature-256": signature,
@@ -208,3 +206,28 @@ def test_ingestion_is_rate_limited_per_client() -> None:
         assert [r.status_code for r in statuses] == [201, 201, 201, 429]
         assert int(statuses[-1].headers["retry-after"]) >= 1
         assert limited.get("/healthz").status_code == 200  # reads and health are not throttled
+
+
+@pytest.mark.parametrize(
+    "header",
+    [b"Bearer ", b"Bearer \xa0", b"Bearer \xe9t\xe9", b"Bearer  " + ALICE_TOKEN.encode(), b"bearer x"],
+)
+def test_malformed_bearer_headers_are_401_never_500(client: TestClient, header: bytes) -> None:
+    response = client.get("/runs", headers={b"Authorization": header})
+    assert response.status_code == 401
+
+
+def test_github_webhook_falls_back_to_the_ingest_token_without_a_secret() -> None:
+    with _client(github_webhook_secret=None) as no_secret:
+        body = json.dumps(WORKFLOW_RUN).encode()
+        headers = {"X-GitHub-Event": "workflow_run", "Content-Type": "application/json"}
+        assert no_secret.post("/webhooks/github", content=body, headers=headers).status_code == 401
+        accepted = no_secret.post("/webhooks/github", content=body, headers={**headers, **INGEST})
+        assert accepted.status_code == 202
+
+
+def test_one_alert_payload_cannot_fan_out_without_bound(client: TestClient) -> None:
+    alerts = [
+        {"status": "firing", "fingerprint": f"f{i}", "labels": {}, "annotations": {}} for i in range(51)
+    ]
+    assert client.post("/webhooks/alertmanager", json={"alerts": alerts}, headers=INGEST).status_code == 413

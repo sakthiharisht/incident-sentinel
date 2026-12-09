@@ -36,7 +36,7 @@ async def test_run_pauses_for_approval_then_executes_the_exact_approved_action(
     outbox = await container.store.outbox_list(view.run_id)
     assert len(outbox) == 1 and outbox[0]["payload"]["title"] == request.action.arguments["title"]
     actions = [a["action"] for a in await container.store.audit_entries(view.run_id)]
-    assert actions == ["approval_granted", "tool_executed"]
+    assert actions == ["approval_granted", "tool_authorized", "tool_executed"]
     assert (await container.store.verify_audit_chain()).valid
     roi = await container.store.roi_rows()
     assert roi[0]["run_id"] == view.run_id and roi[0]["minutes_saved"] > 0
@@ -132,3 +132,20 @@ async def test_traces_follow_genai_semantic_conventions(container: Container, ca
     assert all((s.attributes or {})["gen_ai.tool.name"] for s in tools)
     assert any(s.name == "retrieve runbook" for s in spans)
     assert any(s.name == "invoke_agent incident-sentinel" for s in spans)
+
+
+@pytest.mark.anyio
+async def test_one_approval_request_can_only_be_decided_once(
+    container: Container, case_loader: Loader
+) -> None:
+    view = await container.service.start(await case_loader(container, "GC-002"))
+    snapshot = await container.service.graph.aget_state({"configurable": {"thread_id": view.run_id}})
+    interrupt_id = str(snapshot.interrupts[0].id)
+    # Another process (replica, CLI) got there first: the second decision is refused before a
+    # second token can be minted.
+    assert await container.store.record_decision(
+        run_id=view.run_id, interrupt_id=interrupt_id, approver="bob", approved=True
+    )
+    with pytest.raises(ApprovalGateError, match="already been decided"):
+        await container.service.decide(view.run_id, ApprovalDecision(approve=True), approver="alice")
+    assert await container.store.outbox_list(view.run_id) == []

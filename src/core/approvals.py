@@ -159,25 +159,26 @@ class ApprovalKeys:
     ephemeral: bool
 
 
-def load_approval_keys(settings: Settings) -> ApprovalKeys:
+def load_approval_keys(settings: Settings, *, with_signer: bool = True) -> ApprovalKeys:
     """Load configured keys, or mint an ephemeral pair for dev/test single-process runs.
 
-    An ephemeral pair only works when the MCP server runs in-process; settings validation refuses
-    to start ``env=prod`` without configured keys.
+    ``with_signer=False`` never touches the private key: processes that only verify (the MCP
+    server, queue workers) must not hold it. An ephemeral pair only works with an in-process MCP
+    server, so it is refused for ``env=prod``. Empty values count as unset.
     """
+    seed = settings.approval_signing_key.get_secret_value() if settings.approval_signing_key else ""
     if settings.approval_verify_key:
         public = Ed25519PublicKey.from_public_bytes(_b64d(settings.approval_verify_key))
-        private = (
-            Ed25519PrivateKey.from_private_bytes(_b64d(settings.approval_signing_key.get_secret_value()))
-            if settings.approval_signing_key
-            else None
-        )
+        private = Ed25519PrivateKey.from_private_bytes(_b64d(seed)) if seed and with_signer else None
         if private is not None:
             derived = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
             if derived != public.public_bytes(Encoding.Raw, PublicFormat.Raw):
                 raise ValueError("SENTINEL_APPROVAL_SIGNING_KEY does not match SENTINEL_APPROVAL_VERIFY_KEY")
         return ApprovalKeys(signer_key=private, verifier=ApprovalVerifier(public), ephemeral=False)
-    if settings.approval_signing_key:
+    if seed:
         raise ValueError("SENTINEL_APPROVAL_SIGNING_KEY is set without SENTINEL_APPROVAL_VERIFY_KEY")
+    if settings.env == "prod":
+        raise ValueError("prod refuses ephemeral approval keys: set them with `sentinel keygen`")
     private = Ed25519PrivateKey.generate()
-    return ApprovalKeys(signer_key=private, verifier=ApprovalVerifier(private.public_key()), ephemeral=True)
+    signer = private if with_signer else None
+    return ApprovalKeys(signer_key=signer, verifier=ApprovalVerifier(private.public_key()), ephemeral=True)

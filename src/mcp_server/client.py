@@ -78,6 +78,19 @@ class GovernedToolClient:
         started = time.perf_counter()
         attempts = 0
         last_error = ""
+
+        def record(outcome: Literal["ok", "denied", "error"], error: str | None = None) -> ToolCallRecord:
+            return ToolCallRecord(
+                call_id=call_id,
+                tool=tool,
+                phase=phase,
+                outcome=outcome,
+                attempts=attempts,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                arguments=_redact(arguments),
+                error=error[:500] if error else None,
+            )
+
         with tool_span(tool, run_id=run_id, call_id=call_id, phase=phase) as span:
             while True:
                 attempts += 1
@@ -91,76 +104,20 @@ class GovernedToolClient:
                     if not result.is_error:
                         span.set_attribute("sentinel.tool.outcome", "ok")
                         span.set_attribute("sentinel.tool.attempts", attempts)
-                        return ToolOutcome(
-                            record=self._record(
-                                call_id=call_id,
-                                tool=tool,
-                                phase=phase,
-                                outcome="ok",
-                                attempts=attempts,
-                                started=started,
-                                arguments=arguments,
-                            ),
-                            data=result.structured_content,
-                        )
+                        return ToolOutcome(record=record("ok"), data=result.structured_content)
                     last_error = _error_text(result)
                     if last_error.startswith(DENIED_PREFIX):
                         span.set_attribute("sentinel.tool.outcome", "denied")
                         kind = last_error.removeprefix(f"{DENIED_PREFIX}: ").split(":", 1)[0]
                         add_security_event(kind, tool, last_error)
-                        return ToolOutcome(
-                            record=self._record(
-                                call_id=call_id,
-                                tool=tool,
-                                phase=phase,
-                                outcome="denied",
-                                attempts=attempts,
-                                started=started,
-                                arguments=arguments,
-                                error=last_error,
-                            )
-                        )
+                        return ToolOutcome(record=record("denied", last_error))
                     retryable = last_error.startswith(TRANSIENT_PREFIX)
                 if not retryable or not idempotent or attempts > self._max_retries:
                     span.set_attribute("sentinel.tool.outcome", "error")
                     span.set_attribute("sentinel.tool.attempts", attempts)
-                    return ToolOutcome(
-                        record=self._record(
-                            call_id=call_id,
-                            tool=tool,
-                            phase=phase,
-                            outcome="error",
-                            attempts=attempts,
-                            started=started,
-                            arguments=arguments,
-                            error=last_error,
-                        )
-                    )
+                    return ToolOutcome(record=record("error", last_error))
                 delay = self._base_delay * (2 ** (attempts - 1))
                 await asyncio.sleep(delay + random.uniform(0, delay / 2))  # noqa: S311 - jitter, not crypto
-
-    @staticmethod
-    def _record(
-        *,
-        call_id: str,
-        tool: str,
-        phase: str,
-        outcome: Literal["ok", "denied", "error"],
-        attempts: int,
-        started: float,
-        arguments: dict[str, Any],
-        error: str | None = None,
-    ) -> ToolCallRecord:
-        return ToolCallRecord(
-            call_id=call_id,
-            tool=tool,
-            phase=phase,
-            outcome=outcome,
-            attempts=attempts,
-            latency_ms=round((time.perf_counter() - started) * 1000, 2),
-            arguments=_redact(arguments),
-            error=error[:500] if error else None,
-        )
 
 
 @asynccontextmanager

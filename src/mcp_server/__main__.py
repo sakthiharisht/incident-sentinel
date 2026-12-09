@@ -9,15 +9,19 @@ from __future__ import annotations
 import anyio
 
 from core.approvals import load_approval_keys
-from core.config import get_settings
+from core.config import Settings
 from core.store import OperationalStore
 from mcp_server.factory import open_server_deps
 from mcp_server.server import build_server
 
 
 async def _serve() -> None:
-    settings = get_settings()
-    keys = load_approval_keys(settings)
+    # Only the explicit environment from the parent (or the operator): never read .env, which may
+    # hold the approval signing key this process must not have.
+    settings = Settings(_env_file=None)
+    if settings.approval_signing_key is not None:
+        raise SystemExit("refusing to start: the MCP server must not hold SENTINEL_APPROVAL_SIGNING_KEY")
+    keys = load_approval_keys(settings, with_signer=False)
     if keys.ephemeral:
         raise SystemExit(
             "set SENTINEL_APPROVAL_VERIFY_KEY (see `sentinel keygen`) to run the MCP server standalone"

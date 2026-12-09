@@ -154,3 +154,16 @@ async def test_advisory_run_lock_serialises_replicas() -> None:
 async def _take(store: OperationalStore, run_id: str, order: list[str]) -> None:
     async with store.run_lock(run_id):
         order.append("second acquired")
+
+
+@pytest.mark.anyio
+async def test_audit_log_cannot_be_truncated() -> None:
+    assert DSN is not None
+    store = OperationalStore.from_url(DSN)
+    await store.init()
+    try:
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("TRUNCATE audit_log")
+    finally:
+        await store.close()
