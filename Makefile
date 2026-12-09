@@ -1,7 +1,7 @@
 UV ?= uv
 PG_DSN ?= postgresql://sentinel:sentinel@localhost:5432/sentinel
 
-.PHONY: setup lint format test test-pg test-github eval demo up down demo-docker serve worker graph clean
+.PHONY: setup lint format test test-pg test-github eval eval-live demo up down demo-docker serve worker graph clean
 
 setup: ## install the locked environment (incl. dev tools)
 	$(UV) sync --frozen
@@ -29,6 +29,10 @@ eval: ## golden-set gate, held-out set (safety-gated), retrieval ablation -> eva
 	$(UV) run python -m evals.run
 	$(UV) run python -m evals.run --cases evals/heldout/cases.jsonl --thresholds evals/heldout/thresholds.json --out evals/results/heldout
 	$(UV) run python -m evals.retrieval_ablation
+
+eval-live: ## both sets against the real models (needs ANTHROPIC_API_KEY in .env; ~$3, ~20 min)
+	$(UV) run python -m evals.run --live --thresholds evals/thresholds_live.json --out evals/results/live
+	$(UV) run python -m evals.run --live --cases evals/heldout/cases.jsonl --thresholds evals/heldout/thresholds_live.json --out evals/results/live-heldout
 
 demo: ## end-to-end offline demo: CI failure -> diagnosis -> approval -> draft PR, then a red-team run
 	$(UV) run sentinel demo --scenario ci-dependency-drift
