@@ -1,4 +1,5 @@
-# Local stack: Postgres + pgvector (retrieval, checkpoints, audit/ROI), Arize Phoenix (OTLP traces UI),
+# Local stack (ports bound to 127.0.0.1 only: the database uses a dev password and Phoenix auth is off):
+# Postgres + pgvector (retrieval, checkpoints, audit/ROI), Arize Phoenix (OTLP traces UI),
 # the FastAPI app, and an on-demand CLI demo.
 #
 #   docker compose up -d --build            # postgres, phoenix, app   -> http://localhost:8000/docs
@@ -25,7 +26,7 @@ services:
       POSTGRES_PASSWORD: sentinel
       POSTGRES_DB: sentinel
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -41,8 +42,8 @@ services:
       # SENTINEL_OTLP_HEADERS='{"authorization": "Bearer <key>"}' for the app.
       PHOENIX_ENABLE_AUTH: "false"
     ports:
-      - "6006:6006" # UI + OTLP/HTTP (/v1/traces)
-      - "4317:4317" # OTLP/gRPC
+      - "127.0.0.1:6006:6006" # UI + OTLP/HTTP (/v1/traces)
+      - "127.0.0.1:4317:4317" # OTLP/gRPC
 
   app:
     build: .
@@ -53,7 +54,7 @@ services:
         required: false
     command: ["sh", "-c", "sentinel seed && sentinel serve --host 0.0.0.0 --port 8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy

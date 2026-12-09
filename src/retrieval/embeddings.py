@@ -68,6 +68,8 @@ class LiteLLMEmbedder:
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
         import litellm
 
+        import llm  # noqa: F401  # pins LiteLLM's import-time defaults (no .env loading)
+
         response = await litellm.aembedding(model=self.model, input=list(texts), dimensions=self.dim)
         vectors = [list(map(float, item["embedding"])) for item in response.data]
         if any(len(v) != self.dim for v in vectors):

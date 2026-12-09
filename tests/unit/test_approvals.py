@@ -88,19 +88,23 @@ def test_signer_refuses_tools_that_are_not_human_approvable() -> None:
 
 def test_configured_keys_must_match_and_ephemeral_keys_are_flagged() -> None:
     seed, public = generate_keypair()
-    keys = load_approval_keys(Settings(approval_signing_key=SecretStr(seed), approval_verify_key=public))
+    keys = load_approval_keys(
+        Settings(_env_file=None, approval_signing_key=SecretStr(seed), approval_verify_key=public)
+    )
     assert keys.signer_key is not None and not keys.ephemeral
 
-    verify_only = load_approval_keys(Settings(approval_verify_key=public))
+    verify_only = load_approval_keys(Settings(_env_file=None, approval_verify_key=public))
     assert verify_only.signer_key is None
 
     _, other_public = generate_keypair()
     with pytest.raises(ValueError, match="does not match"):
-        load_approval_keys(Settings(approval_signing_key=SecretStr(seed), approval_verify_key=other_public))
+        load_approval_keys(
+            Settings(_env_file=None, approval_signing_key=SecretStr(seed), approval_verify_key=other_public)
+        )
 
-    assert load_approval_keys(Settings()).ephemeral
+    assert load_approval_keys(Settings(_env_file=None)).ephemeral
 
 
 def test_prod_refuses_to_start_without_keys_and_approvers() -> None:
     with pytest.raises(ValueError, match="SENTINEL_APPROVAL_SIGNING_KEY"):
-        Settings(env="prod")
+        Settings(_env_file=None, env="prod")

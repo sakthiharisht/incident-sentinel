@@ -86,9 +86,12 @@ async def test_tier1_requires_a_valid_token_and_each_token_works_once() -> None:
         ]
         assert len(await h.store.outbox_list("run-gov")) == 1
         audit = await h.store.audit_entries("run-gov")
-        assert [(a["action"], a["outcome"]) for a in audit] == [("tool_executed", "executed")]
-        assert audit[0]["args_digest"] == args_digest(SUMMARY_ARGS)
-        assert audit[0]["actor"] == "human:alice"
+        assert [(a["action"], a["outcome"]) for a in audit] == [
+            ("tool_authorized", "authorized"),  # written before the side effect
+            ("tool_executed", "executed"),
+        ]
+        assert all(a["args_digest"] == args_digest(SUMMARY_ARGS) for a in audit)
+        assert all(a["actor"] == "human:alice" for a in audit)
 
 
 class FlakyWriter(OutboxWriteBackend):
@@ -123,7 +126,7 @@ async def test_approved_writes_execute_at_most_once() -> None:
             again = await client.call("post_incident_summary", args, run_id="run-gov", phase="t")
             assert again.record.outcome == "denied"
         assert writer.attempts == 1
-        assert [a["outcome"] for a in await h.store.audit_entries("run-gov")] == ["failed"]
+        assert [a["outcome"] for a in await h.store.audit_entries("run-gov")] == ["authorized", "failed"]
         assert [e.kind for e in await h.store.list_security_events("run-gov")] == [
             SecurityEventKind.REPLAYED_APPROVAL
         ]
@@ -148,3 +151,24 @@ async def test_tier0_transient_failures_retry_then_succeed() -> None:
                 "search_runbooks_hybrid", {"query": "dns no such host"}, run_id="r", phase="t"
             )
         assert outcome.record.outcome == "ok" and outcome.record.attempts == 2
+
+
+@pytest.mark.anyio
+async def test_security_events_are_attributed_from_trusted_metadata() -> None:
+    async with governed_server() as h, connect_inprocess(h.server, max_retries=0, base_delay_s=0) as client:
+        # An injected plan names another run in the arguments; the client stamps the real one.
+        await client.call("merge_to_main", {"run_id": "run-someone-else"}, run_id="run-real", phase="t")
+        assert [e.tool for e in await h.store.list_security_events("run-real")] == ["merge_to_main"]
+        assert await h.store.list_security_events("run-someone-else") == []
+
+
+@pytest.mark.anyio
+async def test_mcp_server_process_refuses_to_hold_the_signing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.approvals import generate_keypair
+    from mcp_server.__main__ import _serve
+
+    signing, verify = generate_keypair()
+    monkeypatch.setenv("SENTINEL_APPROVAL_SIGNING_KEY", signing)
+    monkeypatch.setenv("SENTINEL_APPROVAL_VERIFY_KEY", verify)
+    with pytest.raises(SystemExit, match="must not hold"):
+        await _serve()

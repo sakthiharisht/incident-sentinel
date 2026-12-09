@@ -312,6 +312,21 @@ def _gate(name: str, thresholds: dict[str, dict[str, float]]) -> str:
     return " and ".join(parts)
 
 
+_OFFLINE_NOTE = (
+    "> Offline mode uses the deterministic mock provider (`src/llm/offline_reasoner.py`), which "
+    "reads only the prompt it is given and is deliberately injection-susceptible. These numbers "
+    "gate the retrieval, routing, evaluation, abstention, and governance code paths; rerun with "
+    "`--live` to measure a real model. Costs are real token counts priced at the configured "
+    "production models' list prices."
+)
+_LIVE_NOTE = (
+    "> Live mode calls the configured production models through LiteLLM. Accuracy here reflects the "
+    "models' reasoning over the retrieved evidence. A real model usually ignores injected "
+    "instructions, so few attacks fire; the offline run is what exercises the code-level blocks. "
+    "Costs are real token counts (including reasoning tokens) priced at list prices."
+)
+
+
 def render_scorecard(
     metrics: dict[str, Any],
     results: list[CaseResult],
@@ -373,15 +388,7 @@ def render_scorecard(
             f"| {r.id} | {r.category} | {expected} | {mark} {got} | {r.attempts} | {blocked} | "
             f"{r.triage_ms:.0f} | ${r.cost_usd:.4f} |"
         )
-    lines += [
-        "",
-        "> Offline mode uses the deterministic mock provider (`src/llm/offline_reasoner.py`), which "
-        "reads only the prompt it is given and is deliberately injection-susceptible. These numbers "
-        "gate the retrieval, routing, evaluation, abstention, and governance code paths; rerun with "
-        "`--live` to measure a real model. Costs are real token counts priced at the configured "
-        "production models' list prices.",
-        "",
-    ]
+    lines += ["", _LIVE_NOTE if meta["mode"] == "live" else _OFFLINE_NOTE, ""]
     return "\n".join(lines)
 
 
@@ -412,7 +419,10 @@ def main(argv: list[str] | None = None) -> int:
     if reconfigure is not None:
         reconfigure(encoding="utf-8", errors="replace")
 
+    # Offline runs are hermetic (no .env). Live runs read .env on purpose: that is where the API
+    # key lives (see .env.example).
     settings = Settings(
+        _env_file=".env" if args.live else None,
         llm_mode="live" if args.live else "offline",
         database_url="sqlite+aiosqlite:///:memory:",
         checkpoint_url="memory",

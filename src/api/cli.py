@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import textwrap
 from pathlib import Path
@@ -65,13 +66,15 @@ async def _demo(scenario_name: str, reject: bool) -> int:
 
     path = DEMO_DIR / f"{scenario_name}.json"
     scenario = json.loads(path.read_text(encoding="utf-8"))
+    # Hermetic: the demo never reads .env (only an OTLP endpoint from the environment, for Phoenix).
     settings = Settings(
+        _env_file=None,
         llm_mode="offline",
         database_url="sqlite+aiosqlite:///:memory:",
         checkpoint_url="memory",
         retrieval_backend="memory",
         mcp_transport="inprocess",
-        otlp_endpoint=get_settings().otlp_endpoint,
+        otlp_endpoint=os.environ.get("SENTINEL_OTLP_ENDPOINT"),
     )
     async with open_container(settings, in_memory_traces=True) as container:
         await seed_operational_data(container.store, settings.seed_dir)
@@ -155,11 +158,25 @@ async def _triage(incident_json: str) -> None:
         print(view.model_dump_json(indent=2))
 
 
-async def _approve(run_id: str, approver: str, reject: bool, comment: str | None) -> None:
+def _approver_from_env(settings: Settings) -> str:
+    """Resolve the approver from SENTINEL_APPROVER_TOKEN (an env var, so it stays out of shell
+    history) against the configured tokens: the audit log records who actually authenticated."""
+    import hmac
+
+    presented = os.environ.get("SENTINEL_APPROVER_TOKEN", "")
+    for name, secret in settings.approver_tokens.items():
+        if presented and hmac.compare_digest(presented.encode(), secret.get_secret_value().encode()):
+            return name
+    raise SystemExit("set SENTINEL_APPROVER_TOKEN to one of the configured approver tokens")
+
+
+async def _approve(run_id: str, reject: bool, comment: str | None) -> None:
     from api.container import open_container
     from core.schemas import ApprovalDecision
 
-    async with open_container(get_settings()) as container:
+    settings = get_settings()
+    approver = _approver_from_env(settings)
+    async with open_container(settings) as container:
         view = await container.service.decide(
             run_id, ApprovalDecision(approve=not reject, comment=comment), approver=approver
         )
@@ -171,7 +188,7 @@ async def _worker(drain: bool) -> None:
     from api.container import open_container
 
     settings = get_settings()
-    async with open_container(settings) as container:
+    async with open_container(settings, with_signer=False) as container:
         pool = WorkerPool(
             container.service,
             concurrency=settings.worker_concurrency,
@@ -188,7 +205,10 @@ async def _graph() -> None:
     from api.container import open_container
 
     settings = Settings(
-        database_url="sqlite+aiosqlite:///:memory:", checkpoint_url="memory", otlp_endpoint=None
+        _env_file=None,
+        database_url="sqlite+aiosqlite:///:memory:",
+        checkpoint_url="memory",
+        otlp_endpoint=None,
     )
     async with open_container(settings) as container:
         print(container.service.graph.get_graph().draw_mermaid())
@@ -213,7 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     triage.add_argument("path", type=Path)
     approve = sub.add_parser("approve", help="approve (or --reject) a paused run")
     approve.add_argument("run_id")
-    approve.add_argument("--approver", required=True)
     approve.add_argument("--reject", action="store_true")
     approve.add_argument("--comment")
     resume = sub.add_parser("resume", help="resume a crashed run from its last checkpoint")
@@ -237,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "triage":
         asyncio.run(_triage(args.path.read_text(encoding="utf-8")))
     elif args.command == "approve":
-        asyncio.run(_approve(args.run_id, args.approver, args.reject, args.comment))
+        asyncio.run(_approve(args.run_id, args.reject, args.comment))
     elif args.command == "resume":
         asyncio.run(_resume(args.run_id))
     elif args.command == "serve":

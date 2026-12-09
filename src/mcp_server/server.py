@@ -65,16 +65,18 @@ class ServerDeps:
 
 
 def _run_id_from(arguments: dict[str, Any], context: Context[Any, Any] | None) -> str | None:
-    if isinstance(arguments.get("run_id"), str):
-        return str(arguments["run_id"])
-    if context is None:
-        return None
-    try:
-        meta = context.request_context.meta
-    except (AttributeError, LookupError, ValueError):
-        return None
+    """Prefer the run id our client stamps into request metadata: tool arguments can be chosen by
+    an injected prompt, which could otherwise file a security event under another run."""
+    meta: Any = None
+    if context is not None:
+        try:
+            meta = context.request_context.meta
+        except (AttributeError, LookupError, ValueError):
+            meta = None
     value = meta.get(RUN_ID_META_KEY) if isinstance(meta, dict) else None
-    return str(value) if value else None
+    if value:
+        return str(value)
+    return str(arguments["run_id"]) if isinstance(arguments.get("run_id"), str) else None
 
 
 class GovernedMCPServer(MCPServer[Any]):
@@ -162,13 +164,15 @@ class GovernedMCPServer(MCPServer[Any]):
 
         audit_common: dict[str, Any] = {
             "actor": f"human:{claims.approver}",
-            "action": "tool_executed",
             "run_id": claims.run_id,
             "tool": name,
             "tier": int(tier),
             "args_digest": args_digest(arguments),
             "approval_jti": claims.jti,
         }
+        # Audit before the side effect: a crash mid-write must not leave an unrecorded write.
+        await self.deps.store.append_audit(**audit_common, action="tool_authorized", outcome="authorized")
+        audit_common["action"] = "tool_executed"
         try:
             result = await self._invoke(name, arguments, context)
         except ToolError as exc:

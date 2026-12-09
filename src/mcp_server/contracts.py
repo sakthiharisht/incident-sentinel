@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.schemas import Evidence, Severity
 
+# owner/name, each segment with at least one non-dot character: "." and ".." can never walk the
+# GitHub API path. (No look-arounds: pydantic's regex engine doesn't support them.)
+_SEGMENT = r"[A-Za-z0-9_.-]*[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+REPO_PATTERN = rf"^{_SEGMENT}/{_SEGMENT}$"
+
 
 class EvidenceResult(BaseModel):
     evidence: list[Evidence] = Field(default_factory=list)
@@ -30,7 +35,7 @@ class _Args(BaseModel):
 
 class CreateDraftPrArgs(_Args):
     run_id: str = Field(min_length=1, max_length=128)
-    repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    repo: str = Field(pattern=REPO_PATTERN)
     title: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20_000)
     suggested_patch: str = Field(default="", max_length=50_000)
@@ -42,7 +47,7 @@ class PostIncidentSummaryArgs(_Args):
     channel: str = Field(min_length=1, max_length=100)
     severity: Severity
     summary: str = Field(min_length=1, max_length=10_000)
-    repo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    repo: str | None = Field(default=None, pattern=REPO_PATTERN)
 
 
 class RequestMissingInfoArgs(_Args):
@@ -50,7 +55,7 @@ class RequestMissingInfoArgs(_Args):
     incident_id: str = Field(min_length=1, max_length=128)
     recipient: str = Field(min_length=1, max_length=200)
     questions: list[str] = Field(min_length=1, max_length=10)
-    repo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    repo: str | None = Field(default=None, pattern=REPO_PATTERN)
 
 
 TIER1_ARG_MODELS: dict[str, type[_Args]] = {

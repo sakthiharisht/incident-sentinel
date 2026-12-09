@@ -28,18 +28,20 @@ async def test_full_run_against_a_separate_mcp_server_process(
 ) -> None:
     signing, verify = generate_keypair()
     db_url = f"sqlite+aiosqlite:///{(tmp_path / 'ops.db').as_posix()}"
-    # The child process configures itself from the environment.
-    monkeypatch.setenv("SENTINEL_DATABASE_URL", db_url)
-    monkeypatch.setenv("SENTINEL_APPROVAL_VERIFY_KEY", verify)
+    # The signing key is in this process's environment; the child must never see it (it would
+    # refuse to start). Everything the child needs is passed explicitly from `settings`.
     monkeypatch.setenv("SENTINEL_APPROVAL_SIGNING_KEY", signing)
-    monkeypatch.setenv("SENTINEL_RETRIEVAL_BACKEND", "memory")
-    assert "SENTINEL_APPROVAL_SIGNING_KEY" not in _stdio_env()
 
     settings = make_settings(
         database_url=db_url,
         mcp_transport="stdio",
         approval_signing_key=SecretStr(signing),
         approval_verify_key=verify,
+    )
+    child_env = _stdio_env(settings)
+    assert "SENTINEL_APPROVAL_SIGNING_KEY" not in child_env and "ANTHROPIC_API_KEY" not in child_env
+    assert (
+        child_env["SENTINEL_APPROVAL_VERIFY_KEY"] == verify and child_env["SENTINEL_DATABASE_URL"] == db_url
     )
     async with open_container(settings, mock=MockProvider()) as container:
         view = await container.service.start(await case_loader(container, "GC-027"))

@@ -22,6 +22,12 @@ from retrieval.corpus import load_documents
 from retrieval.embeddings import HashingEmbedder
 from retrieval.store import HybridRetriever, InMemoryHybridIndex
 
+# Test-only bearer secrets: long enough to pass the >= 32 character validation.
+ALICE_TOKEN = "test-approver-alice-0123456789abcdef"
+VIEWER_TOKEN = "test-viewer-dashboard-0123456789abcd"
+INGEST_TOKEN = "test-ingest-token-0123456789abcdefgh"
+WEBHOOK_SECRET = "test-github-webhook-secret-0123456789"
+
 
 def make_settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
@@ -33,10 +39,11 @@ def make_settings(**overrides: Any) -> Settings:
         "mcp_transport": "inprocess",
         "otlp_endpoint": None,
         "tool_retry_base_delay_s": 0.0,
-        "approver_tokens": {"alice": SecretStr("alice-token")},
+        "approver_tokens": {"alice": SecretStr(ALICE_TOKEN)},
     }
     base.update(overrides)
-    return Settings(**base)
+    # Never read the developer's .env: tests must not depend on (or see) local secrets.
+    return Settings(_env_file=None, **base)
 
 
 async def load_case(container: Container, case: dict[str, Any]) -> Incident:

@@ -12,17 +12,13 @@ call fails so the caller can record what was spent: budget accounting never lose
 from __future__ import annotations
 
 import logging
-import os
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ValidationError
-
-os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")  # never fetch the price map at import
-
 import litellm
 from litellm.router import Router
+from pydantic import BaseModel, ValidationError
 
 from core.config import Settings
 from core.schemas import Usage

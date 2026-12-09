@@ -6,10 +6,21 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, Field, SecretStr, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+MIN_TOKEN_CHARS = 32
+
+
+def check_bearer_secret(name: str, value: str) -> None:
+    """Bearer tokens must be long, printable ASCII, and not a template placeholder."""
+    if len(value) < MIN_TOKEN_CHARS:
+        raise ValueError(f"{name}: tokens must be at least {MIN_TOKEN_CHARS} characters")
+    if not (value.isascii() and value.isprintable()) or any(c.isspace() for c in value):
+        raise ValueError(f"{name}: tokens must be printable ASCII without whitespace")
+    if value.lower().startswith("change-me"):
+        raise ValueError(f"{name}: replace the placeholder token from .env.example")
 
 
 class Settings(BaseSettings):
@@ -65,8 +76,10 @@ class Settings(BaseSettings):
     approval_signing_key: SecretStr | None = None
     # Matching public key, the only key material the MCP server needs.
     approval_verify_key: str | None = None
-    approval_ttl_s: int = Field(default=900, ge=30, le=86_400)
-    # JSON object approver-name -> bearer token, e.g. {"alice": "s3cr3t"}.
+    # Tokens are used the moment a human approves, so they only need to outlive one resume.
+    approval_ttl_s: int = Field(default=120, ge=30, le=3_600)
+    # JSON object approver-name -> bearer token (>= 32 chars; `python -c "import secrets;
+    # print(secrets.token_urlsafe(32))"`).
     approver_tokens: dict[str, SecretStr] = Field(default_factory=dict)
     # Read-only API access (run details, ROI, security events). Approvers can always read.
     viewer_tokens: dict[str, SecretStr] = Field(default_factory=dict)
@@ -101,21 +114,44 @@ class Settings(BaseSettings):
     engineer_hourly_rate_usd: float = Field(default=120.0, gt=0)
     review_minutes_per_run: float = Field(default=5.0, ge=0)
 
+    @field_validator("approver_tokens", "viewer_tokens")
+    @classmethod
+    def _strong_token_maps(cls, tokens: dict[str, SecretStr]) -> dict[str, SecretStr]:
+        for name, token in tokens.items():
+            check_bearer_secret(name, token.get_secret_value())
+        return tokens
+
+    @field_validator("ingest_token", "github_webhook_secret")
+    @classmethod
+    def _strong_shared_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            check_bearer_secret("shared secret", value.get_secret_value())
+        return value
+
     @model_validator(mode="after")
     def _prod_requires_real_keys(self) -> Settings:
+        secrets = [
+            t.get_secret_value() for t in (*self.approver_tokens.values(), *self.viewer_tokens.values())
+        ]
+        if len(secrets) != len(set(secrets)):
+            raise ValueError("every approver and viewer must have a distinct token")
         if self.env == "prod":
+            required = {
+                "SENTINEL_APPROVAL_SIGNING_KEY": self.approval_signing_key,
+                "SENTINEL_APPROVAL_VERIFY_KEY": self.approval_verify_key,
+                "SENTINEL_APPROVER_TOKENS": self.approver_tokens or None,
+                "SENTINEL_INGEST_TOKEN": self.ingest_token,
+                "SENTINEL_GITHUB_WEBHOOK_SECRET": self.github_webhook_secret,
+            }
             missing = [
                 name
-                for name, value in (
-                    ("SENTINEL_APPROVAL_SIGNING_KEY", self.approval_signing_key),
-                    ("SENTINEL_APPROVAL_VERIFY_KEY", self.approval_verify_key),
-                )
-                if value is None
+                for name, value in required.items()
+                if not (value.get_secret_value() if isinstance(value, SecretStr) else value)
             ]
             if missing:
-                raise ValueError(f"prod requires {', '.join(missing)} (generate with `sentinel keygen`)")
-            if not self.approver_tokens:
-                raise ValueError("prod requires SENTINEL_APPROVER_TOKENS")
+                raise ValueError(f"prod requires {', '.join(missing)} (keys: `sentinel keygen`)")
+            if self.rate_limit_per_minute == 0:
+                raise ValueError("prod requires SENTINEL_RATE_LIMIT_PER_MINUTE > 0")
         if self.retrieval_backend == "pgvector" and not self.pg_dsn:
             raise ValueError("SENTINEL_RETRIEVAL_BACKEND=pgvector requires SENTINEL_PG_DSN")
         return self
