@@ -1,0 +1,74 @@
+# Local stack: Postgres + pgvector (retrieval, checkpoints, audit/ROI), Arize Phoenix (OTLP traces UI),
+# the FastAPI app, and an on-demand CLI demo.
+#
+#   docker compose up -d --build            # postgres, phoenix, app   -> http://localhost:8000/docs
+#   docker compose --profile demo run --rm demo   # end-to-end triage, traces -> http://localhost:6006
+#
+# Runs fully offline by default (deterministic mock provider). For real models set
+# SENTINEL_LLM_MODE=live and ANTHROPIC_API_KEY in .env.
+
+x-sentinel-env: &sentinel-env
+  SENTINEL_ENV: dev
+  SENTINEL_LLM_MODE: ${SENTINEL_LLM_MODE:-offline}
+  SENTINEL_DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinel
+  SENTINEL_CHECKPOINT_URL: postgresql://sentinel:sentinel@postgres:5432/sentinel
+  SENTINEL_RETRIEVAL_BACKEND: pgvector
+  SENTINEL_PG_DSN: postgresql://sentinel:sentinel@postgres:5432/sentinel
+  SENTINEL_OTLP_ENDPOINT: http://phoenix:6006/v1/traces
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel
+      POSTGRES_DB: sentinel
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    environment:
+      # Local dev only. With auth on, create an API key in the UI and set
+      # SENTINEL_OTLP_HEADERS='{"authorization": "Bearer <key>"}' for the app.
+      PHOENIX_ENABLE_AUTH: "false"
+    ports:
+      - "6006:6006" # UI + OTLP/HTTP (/v1/traces)
+      - "4317:4317" # OTLP/gRPC
+
+  app:
+    build: .
+    environment:
+      <<: *sentinel-env
+    env_file:
+      - path: .env
+        required: false
+    command: ["sh", "-c", "sentinel seed && sentinel serve --host 0.0.0.0 --port 8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      phoenix:
+        condition: service_started
+
+  demo:
+    build: .
+    profiles: ["demo"]
+    environment:
+      SENTINEL_OTLP_ENDPOINT: http://phoenix:6006/v1/traces
+    command: ["sentinel", "demo", "--scenario", "prompt-injection"]
+    depends_on:
+      phoenix:
+        condition: service_started
+
+volumes:
+  pgdata:

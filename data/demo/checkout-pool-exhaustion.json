@@ -1,0 +1,17 @@
+{
+  "incident": {
+    "id": "alert-demo-2",
+    "source": "alert",
+    "title": "checkout p99 latency 11s and 25% 5xx",
+    "service": "checkout",
+    "body": "p99 latency 11.2s and 5xx ratio 25% for 12m on checkout.\nsqlalchemy.exc.TimeoutError: QueuePool limit of size 10 overflow 10 reached, connection timed out, timeout 30.00\nDatabase CPU 28%.",
+    "labels": {
+      "alertname": "CheckoutHighLatency",
+      "service": "checkout",
+      "severity": "critical"
+    },
+    "received_at": "2026-12-08T18:20:00Z"
+  },
+  "ci_log": null,
+  "deploys": []
+}

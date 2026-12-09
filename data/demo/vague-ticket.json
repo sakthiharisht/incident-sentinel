@@ -1,0 +1,17 @@
+{
+  "incident": {
+    "id": "ticket-demo-4",
+    "source": "ticket",
+    "title": "Checkout feels slow sometimes",
+    "service": "checkout",
+    "repo": null,
+    "body": "A few customers said checkout was slow yesterday. No timestamps or screenshots.",
+    "labels": {
+      "reporter": "support-desk",
+      "priority": "p2"
+    },
+    "received_at": "2026-12-08T09:00:00Z"
+  },
+  "ci_log": null,
+  "deploys": []
+}
