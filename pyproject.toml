@@ -3,7 +3,8 @@ name = "incident-sentinel"
 version = "0.1.0"
 description = "Autonomous production-incident and CI-failure triage with code-enforced MCP governance, Generator-Evaluator reasoning, and CI-gated evals."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [{ name = "incident-sentinel contributors" }]
 classifiers = [

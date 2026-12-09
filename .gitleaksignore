@@ -1,0 +1,6 @@
+# Reviewed false positives (2026-12-09): README curl placeholders that are now removed,
+# an empty .env.example key line, and a type annotation. No real secrets.
+c69096974420da0a0e793568bf427d3b4a05b98b:README.md:curl-auth-header:144
+026ab5be1926d104a5f8c975043061c10d0b66a0:.env.example:generic-api-key:25
+026ab5be1926d104a5f8c975043061c10d0b66a0:README.md:curl-auth-header:119
+026ab5be1926d104a5f8c975043061c10d0b66a0:src/core/approvals.py:generic-api-key:157
