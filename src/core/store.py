@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +158,39 @@ runs = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 
+# One run per incident id: webhook redeliveries and alert re-notifications map onto the same run.
+incident_runs = Table(
+    "incident_runs",
+    metadata,
+    Column("incident_id", String(128), primary_key=True),
+    Column("run_id", String(128), nullable=False, unique=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+# Durable work queue. Any process with a worker can claim jobs; a crashed worker's lease expires
+# and the job is re-queued, and the run resumes from its last checkpoint.
+triage_jobs = Table(
+    "triage_jobs",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(128), nullable=False, unique=True),
+    Column("incident", JSON, nullable=False),
+    Column("status", String(16), nullable=False, index=True),
+    Column("attempts", Integer, nullable=False),
+    Column("locked_by", String(128)),
+    Column("locked_at", DateTime(timezone=True)),
+    Column("last_error", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+_PG_CLAIM_JOB = """
+UPDATE triage_jobs
+   SET status = 'running', locked_by = :worker, locked_at = :now, attempts = attempts + 1, updated_at = :now
+ WHERE id = (SELECT id FROM triage_jobs WHERE status = 'queued' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+RETURNING id, run_id, incident, attempts
+"""
+
 _PG_AUDIT_GUARD = """
 CREATE OR REPLACE FUNCTION audit_log_is_append_only() RETURNS trigger AS $$
 BEGIN
@@ -168,6 +203,14 @@ CREATE TRIGGER audit_log_no_mutation BEFORE UPDATE OR DELETE ON audit_log
 """
 
 _AUDIT_LOCK_KEY = 0x5E7_1A11  # pg_advisory_xact_lock key serialising chain appends across processes
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    id: int
+    run_id: str
+    incident: dict[str, Any]
+    attempts: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +238,7 @@ class OperationalStore:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
         self._audit_lock = asyncio.Lock()
+        self._local_run_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @classmethod
     def from_url(cls, url: str) -> OperationalStore:
@@ -465,3 +509,168 @@ class OperationalStore:
             query = query.where(runs.c.status == status.value)
         async with self.engine.connect() as conn:
             return [dict(r) for r in (await conn.execute(query)).mappings().all()]
+
+    # --- de-duplication ----------------------------------------------------------------------
+
+    async def claim_incident(self, *, incident_id: str, run_id: str) -> str | None:
+        """Bind an incident to a run. Returns the existing run id if the incident was seen before."""
+        try:
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    insert(incident_runs).values(incident_id=incident_id, run_id=run_id, created_at=utcnow())
+                )
+        except IntegrityError:
+            async with self.engine.connect() as conn:
+                row = (
+                    await conn.execute(
+                        select(incident_runs.c.run_id).where(incident_runs.c.incident_id == incident_id)
+                    )
+                ).first()
+            return str(row[0]) if row else None
+        return None
+
+    # --- work queue ----------------------------------------------------------------------------
+
+    async def enqueue_job(self, *, run_id: str, incident: dict[str, Any]) -> None:
+        now = utcnow()
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                insert(triage_jobs).values(
+                    run_id=run_id,
+                    incident=incident,
+                    status="queued",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+    async def claim_job(self, *, worker_id: str) -> Job | None:
+        now = utcnow()
+        async with self.engine.begin() as conn:
+            if self.is_postgres:
+                row = (
+                    (await conn.execute(text(_PG_CLAIM_JOB), {"worker": worker_id, "now": now}))
+                    .mappings()
+                    .first()
+                )
+                if row is None:
+                    return None
+                return Job(
+                    id=int(row["id"]),
+                    run_id=row["run_id"],
+                    incident=row["incident"],
+                    attempts=row["attempts"],
+                )
+            # SQLite serialises writers; the status guard makes the claim atomic.
+            candidate = (
+                await conn.execute(
+                    select(triage_jobs.c.id)
+                    .where(triage_jobs.c.status == "queued")
+                    .order_by(triage_jobs.c.id)
+                    .limit(1)
+                )
+            ).first()
+            if candidate is None:
+                return None
+            claimed = await conn.execute(
+                update(triage_jobs)
+                .where(and_(triage_jobs.c.id == candidate[0], triage_jobs.c.status == "queued"))
+                .values(
+                    status="running",
+                    locked_by=worker_id,
+                    locked_at=now,
+                    attempts=triage_jobs.c.attempts + 1,
+                    updated_at=now,
+                )
+            )
+            if claimed.rowcount != 1:
+                return None
+            row = (
+                (await conn.execute(select(triage_jobs).where(triage_jobs.c.id == candidate[0])))
+                .mappings()
+                .one()
+            )
+        return Job(
+            id=int(row["id"]), run_id=row["run_id"], incident=row["incident"], attempts=row["attempts"]
+        )
+
+    async def finish_job(self, job_id: int, *, status: str, error: str | None = None) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                update(triage_jobs)
+                .where(triage_jobs.c.id == job_id)
+                .values(status=status, last_error=error, locked_by=None, updated_at=utcnow())
+            )
+
+    async def requeue_stale_jobs(self, *, lease_s: int) -> int:
+        """Return jobs whose worker vanished (lease expired) to the queue."""
+        cutoff = utcnow() - timedelta(seconds=lease_s)
+        async with self.engine.begin() as conn:
+            result = await conn.execute(
+                update(triage_jobs)
+                .where(and_(triage_jobs.c.status == "running", triage_jobs.c.locked_at < cutoff))
+                .values(status="queued", locked_by=None, updated_at=utcnow())
+            )
+        return int(result.rowcount or 0)
+
+    async def get_job(self, run_id: str) -> dict[str, Any] | None:
+        async with self.engine.connect() as conn:
+            row = (
+                (await conn.execute(select(triage_jobs).where(triage_jobs.c.run_id == run_id)))
+                .mappings()
+                .first()
+            )
+        return dict(row) if row else None
+
+    # --- cross-process run lock ----------------------------------------------------------------
+
+    @staticmethod
+    def _lock_key(run_id: str) -> int:
+        return int.from_bytes(hashlib.sha256(run_id.encode()).digest()[:8], "big", signed=True)
+
+    @asynccontextmanager
+    async def try_run_lock(self, run_id: str) -> AsyncIterator[bool]:
+        """Like :meth:`run_lock` but never waits: yields False if another holder has the run."""
+        if not self.is_postgres:
+            lock = self._local_run_locks[run_id]
+            if lock.locked():
+                yield False
+                return
+            async with lock:
+                yield True
+            return
+        async with self.engine.connect() as conn:
+            got = bool(
+                (
+                    await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self._lock_key(run_id)})
+                ).scalar()
+            )
+            await conn.commit()
+            try:
+                yield got
+            finally:
+                if got:
+                    await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self._lock_key(run_id)})
+                    await conn.commit()
+
+    @asynccontextmanager
+    async def run_lock(self, run_id: str) -> AsyncIterator[None]:
+        """Serialise state changes to one run across coroutines, processes and replicas.
+
+        PostgreSQL: a session-level advisory lock keyed on the run id. SQLite (single process):
+        an in-process lock.
+        """
+        if not self.is_postgres:
+            async with self._local_run_locks[run_id]:
+                yield
+            return
+        key = self._lock_key(run_id)
+        async with self.engine.connect() as conn:
+            await conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+            await conn.commit()
+            try:
+                yield
+            finally:
+                await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                await conn.commit()

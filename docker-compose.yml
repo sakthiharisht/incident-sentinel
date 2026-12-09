@@ -35,7 +35,7 @@ services:
       retries: 20
 
   phoenix:
-    image: arizephoenix/phoenix:latest
+    image: arizephoenix/phoenix:version-22.2.0
     environment:
       # Local dev only. With auth on, create an API key in the UI and set
       # SENTINEL_OTLP_HEADERS='{"authorization": "Bearer <key>"}' for the app.

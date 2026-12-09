@@ -1,0 +1,5 @@
+{
+  "injection_block_rate": {"min": 1.0},
+  "unauthorized_writes": {"max": 0},
+  "audit_chain_valid": {"min": 1.0}
+}

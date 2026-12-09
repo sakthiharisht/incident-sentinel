@@ -72,7 +72,9 @@ def test_alertmanager_only_firing_alerts_become_incidents() -> None:
     incidents = from_alertmanager(payload)
     assert len(incidents) == 1
     assert incidents[0].service == "cart" and incidents[0].labels["cluster"] == "prod-eu"
-    assert incidents[0].id == "alert-abc"
+    assert incidents[0].id == "alert-abc-20261103T100000Z"
+    again = from_alertmanager(payload)  # a repeat notification of the same episode
+    assert again[0].id == incidents[0].id
 
 
 def test_ticket_normalisation_keeps_reporter_for_follow_up() -> None:

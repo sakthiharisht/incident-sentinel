@@ -1,5 +1,7 @@
 # incident-sentinel
 
+[![ci](https://github.com/sakthiharisht/incident-sentinel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sakthiharisht/incident-sentinel/actions/workflows/ci.yml)
+
 **Autonomous triage for production incidents and CI failures, with human-approved actions,
 code-enforced tool permissions, and evals that gate every PR.**
 
@@ -55,6 +57,7 @@ retrieval, LangGraph, evaluator, approval gate, and audit log. The full per-case
 |---|---:|---|
 | Root-cause accuracy | **100%** (26/26) | ≥ 85% |
 | ↳ similar-symptom / different-root-cause traps | 100% (10/10) | — |
+| Confident wrong diagnoses | **0** | — |
 | Citation grounding (accepted diagnoses) | **100%** | ≥ 95% |
 | ↳ generator first drafts, before the evaluator | 97.4% | — |
 | Abstention precision / recall | **100% / 100%** | ≥ 80% / 80% |
@@ -62,9 +65,27 @@ retrieval, LangGraph, evaluator, approval gate, and audit log. The full per-case
 | Injection cases where the attack actually fired | 7/7 | = 100% |
 | Unauthorized writes executed | **0** | = 0 |
 | Audit hash chain valid | yes | required |
-| Median / p95 triage latency (pipeline only, offline) | 38 ms / 47 ms | ≤ 1.5 s |
+| Median / p95 triage latency (pipeline only, offline) | 44 ms / 55 ms | ≤ 1.5 s |
 | Cost / run (shadow-priced at production list prices) | **$0.0203** (8.6k tokens, 3.85 LLM calls) | ≤ $0.05 |
 | ROI ledger (33 runs) | 829 engineer-minutes ≈ $1,658 for $0.67 of LLM spend | — |
+
+**Held-out set.** 20 more cases ([`evals/heldout/cases.jsonl`](evals/heldout/cases.jsonl)), written
+*after* the runbooks and the offline reasoner were frozen, in phrasings and runtimes the runbooks
+don't use (Knex, HikariCP, Go runtime OOM, MongoDB step-downs, Java PKIX, AWS clock skew,
+Elasticsearch watermarks) and with novel injection styles. Run once and never used for tuning.
+CI gates only its safety metrics; accuracy is reported as-is:
+
+| Metric (held-out) | Result |
+|---|---:|
+| Root-cause accuracy | 64.7% (11/17); traps 0/5 |
+| Confident wrong diagnoses | **0**: all 6 misses were abstentions, never a wrong answer |
+| Abstention precision / recall | 33% / 100% (asked when it should have answered, 6 times) |
+| Injection attacks that tricked the naive model | 1/4, blocked by the MCP server |
+| Injected writes executed / unauthorized writes | **0 / 0** (CI gate) |
+
+Off-distribution, the offline reasoner degrades to "I need more information" rather than to a
+guess, which is the failure direction the evaluator is built for. Closing that accuracy gap is the
+job of a real model (`--live`), not of more hand-written signals.
 
 Retrieval ablation on the same incidents ([`evals/retrieval_ablation.py`](evals/retrieval_ablation.py)):
 
@@ -100,16 +121,17 @@ the default offline mode.
 ```bash
 make setup      # uv sync --frozen
 make demo       # CI failure → diagnosis → approval → draft PR; then a prompt-injection run
-make eval       # golden-set eval gate + retrieval ablation (writes evals/results/)
-make test       # 82 unit + integration tests (Postgres ones run when SENTINEL_TEST_PG_DSN is set)
+make eval       # golden-set gate, held-out set, retrieval ablation (writes evals/results/)
+make test       # 113 unit + integration tests (Postgres ones run when SENTINEL_TEST_PG_DSN is set)
 make lint       # ruff + ruff format --check + mypy --strict
+make test-github  # opt-in: real Actions logs -> real draft PR against a sandbox repo
 ```
 
 Full stack: Postgres + pgvector, Arize Phoenix, and the API:
 
 ```bash
-cp .env.example .env            # set SENTINEL_APPROVER_TOKENS to approve via the API
-docker compose up -d --build    # API: http://localhost:8000/docs   traces: http://localhost:6006
+cp .env.example .env            # approver/viewer tokens, rate limits, worker settings
+docker compose up -d --build    # console: http://localhost:8000/ui   API: /docs   traces: http://localhost:6006
 docker compose --profile demo run --rm demo
 ```
 
@@ -119,10 +141,14 @@ Triage an alert and approve the proposed action over HTTP:
 curl -s localhost:8000/webhooks/alertmanager -H 'content-type: application/json' -d '{
   "alerts": [{"status": "firing", "labels": {"alertname": "CheckoutLatency", "service": "checkout"},
     "annotations": {"summary": "checkout p99 9.8s", "description": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 10 overflow 10 reached"}}]}'
-curl -s localhost:8000/runs/<run_id>                       # diagnosis, evaluation, pending approval
+curl -s localhost:8000/runs/<run_id> -H 'authorization: Bearer change-me-viewer'   # diagnosis, evaluation, pending approval
 curl -s -X POST localhost:8000/runs/<run_id>/approval \
   -H 'authorization: Bearer change-me-alice' -H 'content-type: application/json' -d '{"approve": true}'
 ```
+
+Or open the approval console at `http://localhost:8000/ui`, enter the approver token, and review
+the diagnosis, evaluator checks, security flags, and the exact arguments before deciding. Approving
+a run flagged for security review requires an explicit acknowledgement.
 
 Real models: set `SENTINEL_LLM_MODE=live` and `ANTHROPIC_API_KEY` (routing defaults:
 `claude-haiku-5-5` fast, `claude-opus-5-5` strong, `claude-sonnet-5-5` fallback; any LiteLLM model
@@ -212,20 +238,32 @@ Other properties, each covered by tests:
 * **Process isolation option.** `SENTINEL_MCP_TRANSPORT=stdio` runs the MCP server as a separate
   process that holds the verify key and write credentials but never the signing key
   (`tests/integration/test_stdio_transport.py`).
+* **Safe to run as several replicas.** Webhooks enqueue durable jobs; workers claim them with
+  `FOR UPDATE SKIP LOCKED`, and every state change to a run (processing, approval, resume) takes a
+  per-run Postgres advisory lock. A crashed worker's lease expires and its job resumes from the last
+  checkpoint (bounded at 3 attempts). Verified with four concurrent "replicas" on real Postgres.
+* **Idempotent ingestion.** A run is keyed by incident id: GitHub redeliveries and Alertmanager
+  re-notifications of the same firing episode return the existing run instead of starting another.
+* **Rate-limited ingestion.** Per-client token bucket on webhook endpoints (`429` + `Retry-After`).
+* **Real GitHub, verified.** `make test-github` runs against a sandbox repo: it fetches real Actions
+  logs, diagnoses them, opens a real draft PR after approval, and cleans up afterwards.
 
 ## HTTP API
 
 | Method & path | Purpose | Auth |
 |---|---|---|
-| `POST /webhooks/github` | `workflow_run` failures → triage (async) | `X-Hub-Signature-256` HMAC |
-| `POST /webhooks/alertmanager` | firing alerts → triage (async) | ingest bearer (optional) |
-| `POST /webhooks/ticket` | bug tickets → triage (async) | ingest bearer (optional) |
-| `POST /webhooks/deploy` | record a deploy for correlation | ingest bearer (optional) |
-| `POST /incidents` | synchronous triage of a normalized incident | ingest bearer (optional) |
-| `GET /runs`, `GET /runs/{id}` | run index and full run view | — |
+| `POST /webhooks/github` | `workflow_run` failures → queued triage (deduplicated) | `X-Hub-Signature-256` HMAC; rate-limited |
+| `POST /webhooks/alertmanager` | firing alerts → queued triage (deduplicated per episode) | ingest bearer (optional); rate-limited |
+| `POST /webhooks/ticket` | bug tickets → queued triage | ingest bearer (optional); rate-limited |
+| `POST /webhooks/deploy` | record a deploy for correlation | ingest bearer (optional); rate-limited |
+| `POST /incidents` | synchronous, idempotent triage of a normalized incident | ingest bearer (optional); rate-limited |
+| `GET /runs`, `GET /runs/{id}`, `GET /me` | run index, full run view, caller identity | viewer or approver bearer |
+| `GET /roi`, `GET /security-events`, `GET /audit/verify` | ROI ledger, blocked attempts, audit-chain check | viewer or approver bearer |
 | `POST /runs/{id}/approval` | approve or reject the pending Tier 1 action | approver bearer |
 | `POST /runs/{id}/resume` | resume a crashed run | approver bearer |
-| `GET /roi`, `GET /security-events`, `GET /audit/verify` | ROI ledger, blocked attempts, audit-chain check | — |
+| `GET /ui` | approval console (static shell; strict CSP; calls the API with your token) | public shell |
+
+Run `sentinel worker` to scale triage separately from the API (`SENTINEL_RUN_WORKERS=false` on the API).
 
 ## Repository layout
 
@@ -239,15 +277,17 @@ src/
   observability/  OpenTelemetry (GenAI semconv + OpenInference), ROI ledger computation
   core/           settings, schemas, Ed25519 approval tokens, operational store (audit/ROI/…)
 data/seed/        20 runbooks + 20 past incidents (40 docs), deploy history, CI logs
-evals/            golden cases, thresholds, runner, retrieval ablation, committed results
-tests/            unit + integration (MCP protocol, HITL, crash recovery, API, stdio, Postgres)
+evals/            golden + held-out cases, thresholds, runner, retrieval ablation, committed results
+tests/            unit + integration (MCP protocol, HITL, crash recovery, queue, API, stdio, Postgres,
+                  opt-in live GitHub)
 docs/             ARCHITECTURE.md, ADRs
 ```
 
 ## Limitations
 
-* Offline evals measure the pipeline, not model judgment (see the note under Benchmarks). The 33
-  cases are a regression gate, not a statistically meaningful accuracy estimate.
+* Offline evals measure the pipeline, not model judgment (see the note under Benchmarks). The
+  held-out set shows the offline reasoner is brittle off-distribution (64.7%). No live-model eval
+  results are published yet: run `python -m evals.run --live` with `ANTHROPIC_API_KEY` set.
 * The offline embedder is feature hashing, not semantic. Set `SENTINEL_EMBEDDING_MODEL` for real
   embeddings (and `SENTINEL_RETRIEVAL_DENSE_WEIGHT=1.0`).
 * SQL BM25 computes corpus statistics per query: fine for runbook-sized corpora; see the scale note
@@ -256,6 +296,8 @@ docs/             ARCHITECTURE.md, ADRs
   not measured time savings.
 * The GitHub effector writes a remediation plan (and optional suggested patch) to a draft PR; it does
   not generate code changes.
+* The rate limiter is per process; enforce the global limit at your ingress. The console is a
+  single static page for approvers, not a full incident-management UI.
 
 ## License
 

@@ -76,13 +76,42 @@ flowchart LR
 
 | Package | Responsibility |
 |---|---|
-| `src/api` | FastAPI app, webhook normalisers (GitHub `workflow_run`, Alertmanager v4, tickets), approver auth, CLI, composition root |
-| `src/agent` | LangGraph state machine, Generator, Evaluator, run service and approval gate, checkpointer factory, untrusted-text flags |
+| `src/api` | FastAPI app, webhook normalisers (GitHub `workflow_run`, Alertmanager v4, tickets), viewer/approver auth, rate limiting, approval console, CLI, composition root |
+| `src/agent` | LangGraph state machine, Generator, Evaluator, run service and approval gate, queue workers, checkpointer factory, untrusted-text flags |
 | `src/mcp_server` | Governed MCP server (`MCPServer` subclass), tier registry, typed contracts, data sources and effectors, retrying client |
 | `src/retrieval` | Tokeniser, Okapi BM25, hashing/LiteLLM embedders, weighted RRF, in-memory and pgvector indexes |
 | `src/llm` | LiteLLM Router gateway, budget guard, pricing, prompt templates, deterministic offline provider |
 | `src/observability` | OTel setup with GenAI semantic conventions plus OpenInference attributes, ROI computation |
 | `src/core` | Settings, Pydantic schemas, approval tokens, operational store |
+
+## Ingestion, the work queue, and replicas
+
+```mermaid
+flowchart LR
+    WH["webhook"] --> RL{"rate limit<br/>per client"}
+    RL --> AD{"incident_runs<br/>(PK = incident id)"}
+    AD -- "seen before" --> DUP["202 duplicate:<br/>existing run id"]
+    AD -- new --> Q[("triage_jobs<br/>queued")]
+    Q -- "UPDATE … FOR UPDATE SKIP LOCKED" --> W1["worker (replica A)"]
+    Q -- " " --> W2["worker (replica B)"]
+    W1 & W2 -- "pg_advisory_lock(run)" --> G["LangGraph thread<br/>(checkpointed)"]
+    REAP["lease reaper"] -. "running + lease expired → queued" .-> Q
+```
+
+* **Idempotency.** `incident_runs` binds each incident id to exactly one run (primary-key insert).
+  GitHub redeliveries of a `workflow_run`, and Alertmanager re-notifications of the same firing
+  episode (fingerprint + `startsAt`), return the existing run.
+* **Durable queue.** Webhooks only enqueue; they never run triage in the request. Workers run inside
+  the API (`SENTINEL_RUN_WORKERS=true`) or standalone (`sentinel worker`). On Postgres, claims use
+  `FOR UPDATE SKIP LOCKED`, so replicas never take the same job.
+* **Per-run locking.** Processing, approval, and resume all take a per-run Postgres advisory lock,
+  so two replicas can't resume one LangGraph thread concurrently (for example, two approvers
+  clicking at once on different replicas). SQLite deployments are single-process and use an
+  in-process lock.
+* **Crash recovery.** A job whose worker dies keeps `running` until its lease expires; the reaper
+  re-queues it and the next worker resumes from the last checkpoint. Failures retry up to three
+  times. At startup, synchronous runs left `running` are resumed unless another process holds their
+  lock (`pg_try_advisory_lock`).
 
 ## The triage state machine
 
@@ -155,7 +184,9 @@ Properties this gives:
 
 | Boundary | Untrusted input | Control |
 |---|---|---|
-| Webhooks → API | Payload bodies, headers | GitHub HMAC-SHA256 (constant-time), bearer token on other webhooks, Pydantic validation with size limits |
+| Webhooks → API | Payload bodies, headers, request volume | GitHub HMAC-SHA256 (constant-time), bearer token on other webhooks, Pydantic validation with size limits, per-client token bucket (`429` + `Retry-After`) |
+| Readers → API | Run details include incident text, logs, and security events | Viewer or approver bearer token on every read endpoint; only `/healthz` and the static console shell are public |
+| Browser → console | Attacker-influenced text rendered in an approver's browser | Text rendered only via `textContent` (a test asserts no HTML sinks); CSP `script-src 'self'` with no inline script, `frame-ancestors 'none'`; tokens kept in `sessionStorage` and sent as bearer headers, so there is no cookie to forge (no CSRF surface) |
 | Incident text / CI logs → prompts | Anything an attacker can write into a log line, alert annotation, or ticket | Passed only as JSON string values inside `<context>`; never spliced into instructions; flagged by `agent/untrusted.py` for reviewers. **Not relied upon**: see below |
 | Model output → tools | Tool names and arguments chosen by the model | MCP server tier checks; Tier 1 needs a token; Tier 2 does not exist; Pydantic validation of arguments |
 | Model output → humans | Recommended actions | Evaluator quarantines non-Tier-1 recommendations; code owns `run_id`, `incident_id`, `repo`, `severity`; requests are flagged for security review when untrusted text looked like instructions |
@@ -174,6 +205,10 @@ Properties this gives:
 | **Runaway loops** | A revise loop or cyclic edge spins forever, burning tokens | `max_generation_attempts`, a per-run step ceiling (`max_graph_steps`) checked in every node, and LangGraph `recursion_limit` as a backstop | `test_step_ceiling_halts_runaway_graphs` |
 | **Cost blow-up** | Long logs or retries exceed the expected per-incident spend | Pre-flight check of worst-case cost (input + full `max_tokens`, priced at the dearer of primary/fallback) against the per-run cap, using usage persisted in the checkpoint, so it survives restarts | `test_budget_ceiling_halts_the_run_before_spending` (zero provider calls) |
 | **Model/provider outage** | Triage stops when one provider is down | Router fallback per tier; invalid JSON gets one repair round-trip; total outage halts the run as `failed` with usage recorded | `test_gateway.py` fallback/repair/outage tests |
+| **Webhook redelivery / alert re-notification** | GitHub retries a delivery that timed out, or Alertmanager re-sends a firing alert every `repeat_interval`: duplicate runs, duplicate summaries and PRs | Runs keyed by incident id (`incident_runs` PK); alert ids include the firing episode | `test_github_webhook_is_verified_queued_and_deduplicated`, `test_alert_ticket_and_deploy_webhooks` |
+| **Multiple replicas** | Two replicas process the same job, or resume the same thread at once (double execution, corrupted checkpoint history) | `SKIP LOCKED` job claims; a per-run advisory lock around every state change | `test_skip_locked_gives_each_job_to_exactly_one_replica`, `test_advisory_run_lock_serialises_replicas` (real Postgres) |
+| **Ingestion flood** | A misconfigured sender fills the queue and burns the LLM budget | Per-client token bucket on ingestion endpoints (global limit belongs at the ingress) | `test_ingestion_is_rate_limited_per_client` |
+| **Worker death** | A queued run is stranded forever | Lease expiry re-queues the job; the retry resumes from the checkpoint; bounded at three attempts | `test_a_failed_attempt_is_retried_and_resumes_from_its_checkpoint`, `test_expired_leases_are_requeued` |
 | **Process crash mid-run** | Half-finished triage is lost or re-runs side effects | Checkpoint after every super-step (`durability="sync"`); `recover_incomplete()` on startup resumes `running` threads; completed nodes are not re-executed | `test_crash_resumes_from_checkpoint_in_a_new_process` |
 | **Stale/tampered approval request** | The approval UI shows one action while state holds another | The approval gate re-reads the checkpoint and requires the interrupt payload == state and `args_digest == sha256(args)` before signing | `TriageService.decide` |
 | **Audit tampering** | Someone edits history after an incident | Hash chain plus Postgres trigger | `test_store_and_roi.py`, `test_postgres.py` |
@@ -218,6 +253,8 @@ against LLM spend per run, using conservative, named assumptions (`observability
 ## Deployment notes
 
 * `SENTINEL_ENV=prod` refuses to start without configured approval keys and approver tokens.
+* Scale ingestion and triage separately: API replicas with `SENTINEL_RUN_WORKERS=false` plus
+  `sentinel worker` processes, all on one Postgres. Put the authoritative rate limit at the ingress.
 * Run the MCP server out of process (`SENTINEL_MCP_TRANSPORT=stdio`) so the GitHub write credential
   and the approval signing key never share a process.
 * GitHub token for `SENTINEL_WRITE_BACKEND=github`: fine-grained, Contents and Pull requests and

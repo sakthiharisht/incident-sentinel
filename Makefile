@@ -1,7 +1,7 @@
 UV ?= uv
 PG_DSN ?= postgresql://sentinel:sentinel@localhost:5432/sentinel
 
-.PHONY: setup lint format test test-pg eval demo up down demo-docker serve graph clean
+.PHONY: setup lint format test test-pg test-github eval demo up down demo-docker serve worker graph clean
 
 setup: ## install the locked environment (incl. dev tools)
 	$(UV) sync --frozen
@@ -22,15 +22,19 @@ test-pg: ## include the Postgres/pgvector tests against the compose database
 	docker compose up -d postgres
 	SENTINEL_TEST_PG_DSN=$(PG_DSN) $(UV) run pytest
 
-eval: ## offline golden-set eval gate + retrieval ablation (writes evals/results/)
+test-github: ## live GitHub test; needs SENTINEL_TEST_GITHUB_REPO, SENTINEL_TEST_GITHUB_RUN_ID, SENTINEL_GITHUB_TOKEN
+	$(UV) run pytest -m github -v
+
+eval: ## golden-set gate, held-out set (safety-gated), retrieval ablation -> evals/results/
 	$(UV) run python -m evals.run
+	$(UV) run python -m evals.run --cases evals/heldout/cases.jsonl --thresholds evals/heldout/thresholds.json --out evals/results/heldout
 	$(UV) run python -m evals.retrieval_ablation
 
 demo: ## end-to-end offline demo: CI failure -> diagnosis -> approval -> draft PR, then a red-team run
 	$(UV) run sentinel demo --scenario ci-dependency-drift
 	$(UV) run sentinel demo --scenario prompt-injection
 
-up: ## postgres + phoenix + app (http://localhost:8000/docs, traces at http://localhost:6006)
+up: ## postgres + phoenix + app (http://localhost:8000/ui, traces at http://localhost:6006)
 	docker compose up -d --build
 
 down:
@@ -41,6 +45,9 @@ demo-docker: ## the demo inside the stack, exporting traces to Phoenix
 
 serve:
 	$(UV) run sentinel serve
+
+worker: ## standalone queue workers (pair with SENTINEL_RUN_WORKERS=false on the API)
+	$(UV) run sentinel worker
 
 graph: ## print the LangGraph workflow as Mermaid
 	$(UV) run sentinel graph
