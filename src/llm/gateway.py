@@ -78,7 +78,7 @@ class ModelGateway:
             model_list=[
                 {
                     "model_name": deployment,
-                    "litellm_params": {"model": model, "timeout": settings.llm_timeout_s},
+                    "litellm_params": self._params(model),
                     "model_info": {"id": deployment},
                 }
                 for deployment, model in targets.items()
@@ -91,6 +91,13 @@ class ModelGateway:
         self._budget = BudgetGuard(max_tokens=settings.max_run_tokens, max_cost_usd=settings.max_run_cost_usd)
         # Load the tokenizer now so the first triage does not pay a multi-second cold start.
         litellm.token_counter(model="gpt-4o", text="warm-up")
+
+    def _params(self, model: str) -> dict[str, Any]:
+        params: dict[str, Any] = {"model": model, "timeout": self.settings.llm_timeout_s}
+        key = self.settings.anthropic_api_key
+        if key is not None and model.startswith("anthropic/"):
+            params["api_key"] = key.get_secret_value()
+        return params
 
     def _worst_case_price(self, tier: Tier) -> Price:
         candidates = [price_for(self.priced_as[tier]), price_for(self.priced_as["fallback"])]

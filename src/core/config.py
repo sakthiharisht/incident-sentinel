@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +21,11 @@ class Settings(BaseSettings):
 
     # --- Model gateway -------------------------------------------------------------------------
     llm_mode: Literal["offline", "live"] = "offline"
+    # Read from the environment or the git-ignored .env file, so the key never has to be exported
+    # in a shell or pasted anywhere. Used for `anthropic/*` deployments in live mode.
+    anthropic_api_key: SecretStr | None = Field(
+        default=None, validation_alias=AliasChoices("SENTINEL_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
+    )
     fast_model: str = "anthropic/claude-haiku-5-5"
     strong_model: str = "anthropic/claude-opus-5-5"
     fallback_model: str = "anthropic/claude-sonnet-5-5"

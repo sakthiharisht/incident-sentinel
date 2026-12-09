@@ -101,3 +101,20 @@ async def test_budget_is_enforced_before_any_provider_call() -> None:
             tier="strong", task=PromptTask.EXTRACT_SIGNALS, context=CONTEXT, schema=Signals, spent=Usage()
         )
     assert mock.calls == []
+
+
+def test_live_mode_reads_the_anthropic_key_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-real")
+    settings = make_settings(llm_mode="live")
+    assert settings.anthropic_api_key is not None
+    gateway = ModelGateway(settings)
+    deployments = {d["model_name"]: d["litellm_params"] for d in gateway._router.model_list}
+    assert deployments["strong"]["model"] == "anthropic/claude-opus-5-5"
+    assert deployments["strong"]["api_key"] == "sk-ant-test-not-real"
+    assert gateway.mock is None
+
+
+def test_offline_mode_never_attaches_a_provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-real")
+    gateway = ModelGateway(make_settings(), mock=MockProvider())
+    assert all("api_key" not in d["litellm_params"] for d in gateway._router.model_list)
